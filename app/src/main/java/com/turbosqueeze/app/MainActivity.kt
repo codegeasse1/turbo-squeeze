@@ -314,7 +314,7 @@ class MainActivity : ComponentActivity() {
                     Column(Modifier.padding(14.dp)) {
                         Text("Working… $progress%", color = Color.White, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(8.dp))
-                        LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                        LinearProgressIndicator(progress = progress / 100f, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(6.dp))
                         Text(status, color = Color(0xFFB9C0D0), fontSize = 12.sp)
                     }
