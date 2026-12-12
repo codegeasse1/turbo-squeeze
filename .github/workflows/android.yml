@@ -1,0 +1,86 @@
+name: Android CI — build APK + Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Install platform + build-tools
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Build release APK (debug-signed, installable)
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Rename APKs
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/TurboSqueeze-debug-v1.0.apk || true
+          cp app/build/outputs/apk/release/app-release.apk dist/TurboSqueeze-v1.0.apk || true
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: dist/*.apk
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: apks
+          path: dist
+
+      - name: Create / update Release v1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: TurboSqueeze v1.0.0 — superfast hardware compressor
+          body: |
+            TurboSqueeze v1.0.0 — superfast HARDWARE video compressor (no FFmpeg software encode).
+
+            Install: download TurboSqueeze-v1.0.apk on your phone and open it (allow install from unknown sources).
+
+            - Target-size slider 0.3–4.0 GB (0.1 steps) with -/+ steppers
+            - Same-as-input / MP4 / TS output, any-to-any fast remux
+            - Compression OFF = instant conversion, same size
+            - HEVC (best for 4K→2GB) / AVC / Auto + Smart 1440p turbo mode
+            - Foreground service + progress notification for long 30-min jobs
+          files: dist/*.apk
+          draft: false
+          prerelease: false
