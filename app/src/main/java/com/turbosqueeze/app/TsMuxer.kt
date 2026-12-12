@@ -332,9 +332,9 @@ object TsMuxer {
             // section len = 9 header + streams + 4 CRC
             val streams = mutableListOf<ByteArray>()
             // video
-            streams.add(byteArrayOf(videoType.toByte(), 0xE0.toByte().or(((PID_VIDEO shr 8) and 0x1F).toByte()), (PID_VIDEO and 0xFF).toByte(), 0x00, 0x00))
+            streams.add(byteArrayOf(videoType.toByte(), ((0xE0 or ((PID_VIDEO shr 8) and 0x1F)) and 0xFF).toByte(), (PID_VIDEO and 0xFF).toByte(), 0x00, 0x00))
             // audio (AAC)
-            streams.add(byteArrayOf(STREAM_AUDIO_AAC.toByte(), 0xE0.toByte().or(((PID_AUDIO shr 8) and 0x1F).toByte()), (PID_AUDIO and 0xFF).toByte(), 0x00, 0x00))
+            streams.add(byteArrayOf(STREAM_AUDIO_AAC.toByte(), ((0xE0 or ((PID_AUDIO shr 8) and 0x1F)) and 0xFF).toByte(), (PID_AUDIO and 0xFF).toByte(), 0x00, 0x00))
             val streamBytes = streams.sumOf { it.size }
             val sectionLen = 9 + streamBytes + 4
             val section = ByteArray(3 + sectionLen)
