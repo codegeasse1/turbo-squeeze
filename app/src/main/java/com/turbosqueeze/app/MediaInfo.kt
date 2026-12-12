@@ -80,12 +80,12 @@ object MediaInfo {
                         if (w <= 0) w = f.intOr(MediaFormat.KEY_WIDTH, 0)
                         if (h <= 0) h = f.intOr(MediaFormat.KEY_HEIGHT, 0)
                         vDurationUs = f.longOr(MediaFormat.KEY_DURATION, 0L)
-                        vBitrate = f.intOr(MediaFormat.KEY_BITRATE, 0)
+                        vBitrate = f.intOr(MediaFormat.KEY_BIT_RATE, 0)
                         fps = f.floatOr(MediaFormat.KEY_FRAME_RATE, 0f)
                         rot = f.intOr("rotation-degrees", rot)
                     } else if (mime.startsWith("audio/") && aMime == null) {
                         aMime = mime
-                        aBitrate = f.intOr(MediaFormat.KEY_BITRATE, 0)
+                        aBitrate = f.intOr(MediaFormat.KEY_BIT_RATE, 0)
                     }
                 }
             } finally {
