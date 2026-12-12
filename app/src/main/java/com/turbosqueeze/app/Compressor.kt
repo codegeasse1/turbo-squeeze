@@ -41,7 +41,10 @@ object Compressor {
         val codecPref: CodecPref,
         val outWidth: Int,
         val outHeight: Int,
-        val applyResize: Boolean
+        val applyResize: Boolean,
+        val frameRate: Int = 0, // 0 = keep original, else max fps cap
+        val removeAudio: Boolean = false,
+        val keepAudioOriginal: Boolean = false
     )
 
     @OptIn(UnstableApi::class)
@@ -58,20 +61,22 @@ object Compressor {
             CodecPref.AUTO -> if (deviceSupportsHevc()) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
         }
 
-        val encoderFactory = DefaultEncoderFactory.Builder(ctx)
+        val encBuilder = DefaultEncoderFactory.Builder(ctx)
             .setRequestedVideoEncoderSettings(
                 androidx.media3.transformer.VideoEncoderSettings.Builder()
                     .setBitrate(job.videoBitrate)
                     .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                     .build()
             )
-            .setRequestedAudioEncoderSettings(
+            .setEnableFallback(false) // fail loudly instead of silently going software
+        if (!job.removeAudio && !job.keepAudioOriginal) {
+            encBuilder.setRequestedAudioEncoderSettings(
                 AudioEncoderSettings.Builder()
                     .setBitrate(job.audioBitrate)
                     .build()
             )
-            .setEnableFallback(false) // fail loudly instead of silently going software
-            .build()
+        }
+        val encoderFactory = encBuilder.build()
 
         val effects = if (job.applyResize && job.outWidth > 0 && job.outHeight > 0) {
             Effects(
@@ -82,9 +87,11 @@ object Compressor {
             Effects.EMPTY
         }
 
-        val edited = EditedMediaItem.Builder(MediaItem.fromUri(inUri))
+        val eBuilder = EditedMediaItem.Builder(MediaItem.fromUri(inUri))
             .setEffects(effects)
-            .build()
+        if (job.removeAudio) eBuilder.setRemoveAudio(true)
+        if (job.frameRate > 0) eBuilder.setFrameRate(job.frameRate)
+        val edited = eBuilder.build()
 
         val done = CompletableDeferred<Unit>()
         var jobError: Throwable? = null
@@ -99,10 +106,13 @@ object Compressor {
             }
         }
 
-        val transformer = Transformer.Builder(ctx)
+        val tBuilder = Transformer.Builder(ctx)
             .setVideoMimeType(videoMime)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
             .setEncoderFactory(encoderFactory)
+        if (!job.removeAudio && !job.keepAudioOriginal) {
+            tBuilder.setAudioMimeType(MimeTypes.AUDIO_AAC)
+        }
+        val transformer = tBuilder
             .addListener(listener)
             .build()
 
