@@ -11,8 +11,8 @@ android {
         applicationId = "com.turbosqueeze.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.1"
+        versionCode = 4
+        versionName = "2.1.0"
     }
 
     // Per-ABI APKs: arm64-v8a (modern phones), armeabi-v7a (old 32-bit), universal.
