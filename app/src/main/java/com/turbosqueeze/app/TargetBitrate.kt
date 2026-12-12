@@ -1,5 +1,6 @@
 package com.turbosqueeze.app
 
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -45,11 +46,16 @@ object TargetBitrate {
         return Plan(total, vb, audioBitrate, ow, oh, warn)
     }
 
-    /** Adaptive target-size bounds derived from the input file. Never a fixed 0.3–4 GB. */
+    /**
+     * Adaptive target-size bounds derived from the input file.
+     * The upper bound is 95% of the source: compression must never produce a
+     * larger file, not even when the slider is dragged all the way up.
+     */
     fun sizeBounds(inputBytes: Long): Pair<Long, Long> {
         if (inputBytes <= 100_000) return 1_000_000L to 4_000_000_000L
         val min = maxOf(500_000L, (inputBytes * 0.03).toLong())
-        return min to inputBytes
+        val max = maxOf(min + 1L, (inputBytes * 0.95).toLong())
+        return min to max
     }
 
     fun defaultTarget(inputBytes: Long): Long {
@@ -59,21 +65,21 @@ object TargetBitrate {
 
     fun formatGB(bytes: Long): String {
         val gb = bytes / 1_000_000_000.0
-        return String.format("%.1f GB", gb)
+        return String.format(Locale.US, "%.1f GB", gb)
     }
 
     /** Short adaptive size: "15.5 MB" or "2.35 GB". */
     fun formatSizeShort(bytes: Long): String {
         if (bytes <= 0) return "—"
-        return if (bytes >= 1_000_000_000L) String.format("%.2f GB", bytes / 1_000_000_000.0)
-        else String.format("%.1f MB", bytes / 1_000_000.0)
+        return if (bytes >= 1_000_000_000L) String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
+        else String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
     }
 
     fun formatSizeMb(bytes: Long): String = formatSizeShort(bytes)
 
     fun formatBitrate(bps: Int): String {
-        return if (bps >= 1_000_000) String.format("%.2f Mbps", bps / 1_000_000.0)
-        else String.format("%d kbps", bps / 1000)
+        return if (bps >= 1_000_000) String.format(Locale.US, "%.2f Mbps", bps / 1_000_000.0)
+        else String.format(Locale.US, "%d kbps", bps / 1000)
     }
 }
 
@@ -102,13 +108,19 @@ object Resolutions {
 }
 
 object Qualities {
-    data class Q(val label: String, val bpp: Double, val desc: String)
+    /**
+     * Quality presets are now fractions of the source video bitrate, so a preset
+     * can never ask the encoder for more bits than the original already uses.
+     * [bpp] is only the fallback when the source bitrate cannot be read.
+     */
+    data class Q(val label: String, val ratio: Double, val bpp: Double, val desc: String)
+
     val all = listOf(
-        Q("Ultra", 0.14, "Near-transparent • large file"),
-        Q("High", 0.10, "Great quality"),
-        Q("Balanced", 0.07, "Good quality, much smaller"),
-        Q("Compact", 0.045, "Small file, some softening"),
-        Q("Tiny", 0.028, "Smallest file, visible artifacts")
+        Q("Ultra", 0.88, 0.100, "Near-transparent • still smaller than the source"),
+        Q("High", 0.65, 0.075, "Great quality, noticeably smaller"),
+        Q("Balanced", 0.45, 0.055, "Good quality, much smaller"),
+        Q("Compact", 0.30, 0.038, "Small file, some softening"),
+        Q("Tiny", 0.18, 0.026, "Smallest file, visible artifacts")
     )
 
     fun bitrate(w: Int, h: Int, fps: Int, bpp: Double): Int {
