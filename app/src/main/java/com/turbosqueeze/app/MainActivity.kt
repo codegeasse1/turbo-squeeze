@@ -173,6 +173,27 @@ class MainActivity : ComponentActivity() {
         var writtenBytes by remember { mutableStateOf(0L) }
         var runJob by remember { mutableStateOf<Job?>(null) }
 
+        // Batch / pause-resume state
+        var singleTask by remember { mutableStateOf<Compressor.Task?>(null) }
+        var singleLabel by remember { mutableStateOf("") }
+        var batchMode by remember { mutableStateOf(false) }
+        var expandedJobId by remember { mutableStateOf<Long?>(null) }
+        val batch = remember { BatchManager(this@MainActivity, scope) }
+
+        fun currentSettings() = BatchSettings(
+            enableCompression = enableCompression,
+            codecChoice = codecChoice,
+            audioChoice = audioChoice,
+            outChoice = outChoice,
+            bitrateAuto = bitrateAuto,
+            customMbps = customMbps,
+            mode = mode,
+            targetMb = targetMB,
+            qualityIdx = qualityIdx,
+            resIdx = resIdx,
+            fpsIdx = fpsIdx
+        )
+
         val fpsOptions = listOf(0, 60, 30, 24)
         val fpsLabels = listOf("Original", "60 fps", "30 fps", "24 fps")
 
@@ -180,6 +201,8 @@ class MainActivity : ComponentActivity() {
             inUri = uri
             outFile = null
             err = null
+            singleTask?.takeIf { it.state != Compressor.TaskState.DONE }?.cancel()
+            singleTask = null
             galleryNote = null
             progress = 0
             writtenBytes = 0L
@@ -242,6 +265,9 @@ class MainActivity : ComponentActivity() {
 
         val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) handleUri(uri)
+        }
+        val batchPickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (!uris.isNullOrEmpty()) batch.addUris(uris, currentSettings())
         }
         val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
@@ -341,10 +367,20 @@ class MainActivity : ComponentActivity() {
             mode == 1 -> "⚡  COMPRESS • ${quality.label.uppercase()}"
             else -> "⚡  COMPRESS • ${TargetBitrate.formatBitrate(effVideoBps)}"
         }
-        val canStart = !busy && inUri != null && !probing
+        val st = singleTask?.state
+        val singleHoldsControls = st == Compressor.TaskState.RUNNING ||
+                st == Compressor.TaskState.PAUSED ||
+                st == Compressor.TaskState.FAILED ||
+                st == Compressor.TaskState.FINALIZING
+        val singleActive = singleHoldsControls
+        val batchPaused = batch.jobs.any { it.state == BatchJobState.PAUSED }
+        val batchBusy = batch.isBusy || batchPaused
+        val controlsEnabled = !busy && !singleHoldsControls && !(batchMode && batchBusy) && !probing
+        val canStart = !busy && !singleHoldsControls && inUri != null && !probing && !batchMode
+        val modeToggleEnabled = !busy && !singleHoldsControls && !batchBusy && !probing
 
-        fun startCompression() {
-            val uri = inUri ?: return
+        fun startInstant(uri: Uri, pp: MediaProbe) {
+            singleTask = null
             runJob?.cancel()
             runJob = scope.launch {
                 busy = true
@@ -352,7 +388,6 @@ class MainActivity : ComponentActivity() {
                 outFile = null
                 galleryNote = null
                 progress = 0
-                writtenBytes = 0L
                 elapsedSec = 0
                 etaSec = -1
                 window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -361,16 +396,14 @@ class MainActivity : ComponentActivity() {
                 val t0 = System.currentTimeMillis()
                 var lastNotif = 0L
                 var shownPct = 0
-                var tmpMp4: File? = null
 
-                fun publish(pct: Int, bytes: Long, label: String) {
+                fun publish(pct: Int, label: String) {
                     val now = System.currentTimeMillis()
                     val el = ((now - t0) / 1000L).toInt().coerceAtLeast(0)
                     val clamped = maxOf(pct.coerceIn(0, 100), shownPct)
                     shownPct = clamped
                     progress = clamped
                     elapsedSec = el
-                    if (bytes > 0) writtenBytes = bytes
                     etaSec = when {
                         clamped >= 100 -> 0
                         clamped >= 3 && el >= 2 -> ((el.toLong() * (100 - clamped)) / clamped).toInt()
@@ -384,7 +417,6 @@ class MainActivity : ComponentActivity() {
                 }
 
                 try {
-                    val pp = probe ?: throw IllegalArgumentException("Video info not loaded yet")
                     val outExt = resolveExt(pp.container, outChoice)
                     val outDir = (getExternalFilesDir(null) ?: filesDir)
                         .let { File(it, "TurboSqueeze").apply { mkdirs() } }
@@ -395,101 +427,34 @@ class MainActivity : ComponentActivity() {
                     val finalFile = File(outDir, "${base}_squeezed.$outExt")
                     if (finalFile.exists()) finalFile.delete()
 
-                    if (!enableCompression) {
-                        publish(1, 0L, "Starting conversion…")
-                        val inCont = pp.container
-                        if (inCont == outExt) {
-                            withContext(Dispatchers.IO) {
-                                FastRemuxer.copyRaw(this@MainActivity, uri, finalFile.absolutePath) { pct ->
-                                    runOnUiThread { publish(pct * 97 / 100, 0L, "Copying stream…") }
-                                }
+                    publish(1, "Starting conversion…")
+                    val inCont = pp.container
+                    if (inCont == outExt) {
+                        withContext(Dispatchers.IO) {
+                            FastRemuxer.copyRaw(this@MainActivity, uri, finalFile.absolutePath) { pct ->
+                                runOnUiThread { publish(pct * 97 / 100, "Copying stream…") }
                             }
-                        } else if (outExt == "ts") {
-                            withContext(Dispatchers.IO) {
-                                TsMuxer.mp4ToTs(this@MainActivity, uri, finalFile.absolutePath) { pct ->
-                                    runOnUiThread { publish(pct * 97 / 100, 0L, "Remuxing to TS…") }
-                                }
-                            }
-                        } else {
-                            withContext(Dispatchers.IO) {
-                                FastRemuxer.remuxCopy(
-                                    this@MainActivity, uri, finalFile.absolutePath,
-                                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-                                ) { pct ->
-                                    runOnUiThread { publish(pct * 97 / 100, 0L, "Remuxing…") }
-                                }
+                        }
+                    } else if (outExt == "ts") {
+                        withContext(Dispatchers.IO) {
+                            TsMuxer.mp4ToTs(this@MainActivity, uri, finalFile.absolutePath) { pct ->
+                                runOnUiThread { publish(pct * 97 / 100, "Remuxing to TS…") }
                             }
                         }
                     } else {
-                        val src = pp
-                        if (src.durationMs <= 0) throw IllegalArgumentException("Could not read duration")
-                        val vb = effVideoBps
-                        if (vb <= 0) throw IllegalArgumentException("Bitrate not computed — pick a video first")
-
-                        val ow = outDims.first.takeIf { it > 0 } ?: src.width
-                        val oh = outDims.second.takeIf { it > 0 } ?: src.height
-                        val applyResize = ow != src.width || oh != src.height
-                        val codecPref = when (codecChoice) {
-                            1 -> Compressor.CodecPref.HEVC
-                            2 -> Compressor.CodecPref.AVC
-                            else -> Compressor.CodecPref.AUTO
-                        }
-                        val codecName = when (codecPref) {
-                            Compressor.CodecPref.HEVC -> "HEVC"
-                            Compressor.CodecPref.AVC -> "AVC"
-                            else -> "AVC • fast"
-                        }
-
-                        val tmp = File(outDir, ".tmp_${System.currentTimeMillis()}.mp4")
-                        tmpMp4 = tmp
-                        val scaleTo = if (outExt == "ts") 85 else 97
-
-                        publish(1, 0L, "$codecName • ${TargetBitrate.formatBitrate(vb)} • ${ow}×${oh}")
-                        Compressor.compress(
-                            this@MainActivity, uri, tmp.absolutePath,
-                            Compressor.EncodeJob(
-                                videoBitrate = vb,
-                                audioBitrate = audioOutBps,
-                                codecPref = codecPref,
-                                outWidth = ow,
-                                outHeight = oh,
-                                applyResize = applyResize,
-                                frameRate = fpsCap,
-                                removeAudio = muted,
-                                keepAudioOriginal = keepAudio,
-                                expectedBytes = estBytes
-                            )
-                        ) { pct, bytes ->
-                            publish(
-                                pct * scaleTo / 100,
-                                bytes,
-                                "$codecName • ${TargetBitrate.formatBitrate(vb)} • ${ow}×${oh}"
-                            )
-                        }
-
-                        if (outExt == "ts") {
-                            publish(85, 0L, "Muxing MPEG-TS…")
-                            withContext(Dispatchers.IO) {
-                                TsMuxer.mp4ToTs(this@MainActivity, Uri.fromFile(tmp), finalFile.absolutePath) { pct ->
-                                    runOnUiThread { publish(85 + pct * 15 / 100, 0L, "Muxing MPEG-TS…") }
-                                }
-                            }
-                            try { tmp.delete() } catch (_: Exception) {}
-                        } else {
-                            withContext(Dispatchers.IO) {
-                                if (!tmp.renameTo(finalFile)) {
-                                    tmp.copyTo(finalFile, overwrite = true)
-                                    tmp.delete()
-                                }
+                        withContext(Dispatchers.IO) {
+                            FastRemuxer.remuxCopy(
+                                this@MainActivity, uri, finalFile.absolutePath,
+                                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+                            ) { pct ->
+                                runOnUiThread { publish(pct * 97 / 100, "Remuxing…") }
                             }
                         }
                     }
 
                     val secs = ((System.currentTimeMillis() - t0) / 1000L).toInt()
                     val mime = if (outExt == "ts") "video/mp2t" else "video/mp4"
-                    publish(98, finalFile.length(), "Saving to Movies/TurboSqueeze…")
-                    // Copying to the public gallery used to run on the UI thread, which
-                    // froze the app for seconds after the progress reached 100%.
+                    publish(98, "Saving to Movies/TurboSqueeze…")
                     val gal = withContext(Dispatchers.IO) { saveToPublicGallery(finalFile, mime) }
                     galleryNote = gal
                     status = if (gal != null) {
@@ -497,22 +462,129 @@ class MainActivity : ComponentActivity() {
                     } else {
                         "Done in ${fmtElapsed(secs)} • saved in app storage"
                     }
-                    publish(100, finalFile.length(), status)
+                    publish(100, status)
                     outFile = finalFile
                 } catch (e: CancellationException) {
                     status = "Cancelled"
                     throw e
                 } catch (e: Exception) {
-                    err = "Failed: ${(e.message ?: e.toString()).take(600)}\nTip: try AVC instead of HEVC, or a lower resolution."
+                    err = "Failed: ${(e.message ?: e.toString()).take(600)}"
                     status = "Idle"
                 } finally {
                     busy = false
                     runJob = null
-                    try { tmpMp4?.takeIf { it.exists() }?.delete() } catch (_: Exception) {}
                     try { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Exception) {}
                     CompressService.stop(this@MainActivity)
                 }
             }
+        }
+
+        fun startCompression() {
+            val uri = inUri ?: return
+            val pp = probe ?: return
+
+            if (!enableCompression) {
+                startInstant(uri, pp)
+                return
+            }
+            outFile = null
+            galleryNote = null
+            if (pp.durationMs <= 0) {
+                err = "Could not read duration"
+                return
+            }
+            val vb = effVideoBps
+            if (vb <= 0) {
+                err = "Bitrate not computed — pick a video first"
+                return
+            }
+            val ow = outDims.first.takeIf { it > 0 } ?: pp.width
+            val oh = outDims.second.takeIf { it > 0 } ?: pp.height
+            val applyResize = ow != pp.width || oh != pp.height
+            val codecPref = when (codecChoice) {
+                1 -> Compressor.CodecPref.HEVC
+                2 -> Compressor.CodecPref.AVC
+                else -> Compressor.CodecPref.AUTO
+            }
+            val codecName = when (codecPref) {
+                Compressor.CodecPref.HEVC -> "HEVC"
+                Compressor.CodecPref.AVC -> "AVC"
+                else -> "AVC • fast"
+            }
+            val outExt = resolveExt(pp.container, outChoice)
+            val outDir = (getExternalFilesDir(null) ?: filesDir)
+                .let { File(it, "TurboSqueeze").apply { mkdirs() } }
+            val base = (displayName?.substringBeforeLast('.') ?: "video")
+                .replace(Regex("[^A-Za-z0-9._-]+"), "_")
+                .take(60)
+                .ifBlank { "video" }
+
+            val encodeJob = Compressor.EncodeJob(
+                videoBitrate = vb,
+                audioBitrate = audioOutBps,
+                codecPref = codecPref,
+                outWidth = ow,
+                outHeight = oh,
+                applyResize = applyResize,
+                frameRate = fpsCap,
+                removeAudio = muted,
+                keepAudioOriginal = keepAudio,
+                expectedBytes = estBytes,
+                durationMs = pp.durationMs,
+                outExt = outExt
+            )
+
+            val old = singleTask
+            if (old != null && old.state != Compressor.TaskState.DONE &&
+                old.state != Compressor.TaskState.FINALIZING
+            ) {
+                old.cancel()
+            }
+
+            err = null
+            singleLabel = "$codecName • ${TargetBitrate.formatBitrate(vb)} • ${ow}×${oh}"
+            status = singleLabel
+            val task = Compressor.Task(
+                ctx = this@MainActivity,
+                uri = uri,
+                job = encodeJob,
+                outDir = outDir,
+                baseName = base,
+                scope = scope,
+                onTick = { t ->
+                    CompressService.update(this@MainActivity, t.progress, status)
+                },
+                onStateChanged = { t ->
+                    when (t.state) {
+                        Compressor.TaskState.PAUSED -> {
+                            status = "Paused at ${t.progress}%"
+                            try { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Exception) {}
+                            CompressService.stop(this@MainActivity)
+                        }
+                        Compressor.TaskState.DONE -> {
+                            status = "Finished • ${TargetBitrate.formatSizeShort(t.finalFile.length())}"
+                            try { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Exception) {}
+                            CompressService.stop(this@MainActivity)
+                        }
+                        Compressor.TaskState.FAILED -> {
+                            status = "Failed"
+                            try { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Exception) {}
+                            CompressService.stop(this@MainActivity)
+                        }
+                        Compressor.TaskState.CANCELED -> {
+                            status = "Cancelled"
+                            singleTask = null
+                            try { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) } catch (_: Exception) {}
+                            CompressService.stop(this@MainActivity)
+                        }
+                        else -> {}
+                    }
+                }
+            )
+            singleTask = task
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            CompressService.start(this@MainActivity)
+            task.start()
         }
 
         Box(Modifier.fillMaxSize().background(Bg)) {
@@ -570,6 +642,20 @@ class MainActivity : ComponentActivity() {
                                         fontSize = 12.sp
                                     )
                                 }
+                                Spacer(Modifier.weight(1f))
+                                Box(
+                                    Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.White.copy(alpha = 0.20f))
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        "v2.1.0",
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                             Spacer(Modifier.height(14.dp))
                             Text(
@@ -587,7 +673,24 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    // ---------- MODE ----------
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SelectChip(
+                            label = "Single video",
+                            selected = !batchMode,
+                            modifier = Modifier.weight(1f),
+                            enabled = modeToggleEnabled
+                        ) { batchMode = false }
+                        SelectChip(
+                            label = "Batch • ${batch.jobs.size}",
+                            selected = batchMode,
+                            modifier = Modifier.weight(1f),
+                            enabled = modeToggleEnabled
+                        ) { batchMode = true }
+                    }
+
                     // ---------- 1. INPUT ----------
+                    if (!batchMode) {
                     SectionCard {
                         SectionHeader(
                             "01",
@@ -608,7 +711,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                     )
                                     .border(1.dp, Stroke, RoundedCornerShape(18.dp))
-                                    .clickable(enabled = !busy && !probing) { pickLauncher.launch(arrayOf("video/*")) },
+                                    .clickable(enabled = controlsEnabled && !probing) { pickLauncher.launch(arrayOf("video/*")) },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -723,8 +826,103 @@ class MainActivity : ComponentActivity() {
                                 SelectChip(
                                     label = "Change",
                                     selected = false,
-                                    enabled = !busy && !probing
+                                    enabled = controlsEnabled && !probing
                                 ) { pickLauncher.launch(arrayOf("video/*")) }
+                            }
+                        }
+                    }
+                    } else {
+                        SectionCard {
+                            SectionHeader(
+                                "01",
+                                "Batch videos",
+                                if (batch.jobs.isEmpty()) "Select any number of videos"
+                                else "${batch.jobs.size} videos • ${TargetBitrate.formatSizeShort(batch.totalBytes)}"
+                            )
+
+                            if (batch.jobs.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(148.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(
+                                            Brush.verticalGradient(
+                                                listOf(Color(0xFF161D2C), Color(0xFF0C111B))
+                                            )
+                                        )
+                                        .border(1.dp, Stroke, RoundedCornerShape(18.dp))
+                                        .clickable(enabled = controlsEnabled) {
+                                            batchPickLauncher.launch(arrayOf("video/*"))
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("🎬", fontSize = 34.sp)
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            "Select videos",
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            "Pick any number — they all start together",
+                                            color = TextMuted,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                            } else {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    SelectChip("➕  Add videos", false, enabled = controlsEnabled) {
+                                        batchPickLauncher.launch(arrayOf("video/*"))
+                                    }
+                                    SelectChip("Apply settings to all", false, enabled = controlsEnabled) {
+                                        batch.applyAll(currentSettings())
+                                    }
+                                    SelectChip("Clear", false, enabled = controlsEnabled) {
+                                        expandedJobId = null
+                                        batch.clear()
+                                    }
+                                }
+                                if (batch.loading > 0) {
+                                    Text(
+                                        "Reading ${batch.loading} video(s)…",
+                                        color = Accent2,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                batch.jobs.forEach { job ->
+                                    BatchItemCard(
+                                        job = job,
+                                        expanded = expandedJobId == job.id,
+                                        onToggle = {
+                                            expandedJobId = if (expandedJobId == job.id) null else job.id
+                                        },
+                                        onRemove = { batch.remove(job) },
+                                        onStop = { batch.pause(job) },
+                                        onResume = { batch.resume(job) },
+                                        onCancel = { batch.cancel(job) },
+                                        onOpen = { f -> openFile(f) },
+                                        onShare = { f -> shareFile(f) }
+                                    )
+                                }
+                            }
+                            batch.error?.let {
+                                Text(it, color = Danger, fontSize = 12.sp)
+                            }
+                            if (batch.jobs.size > 1) {
+                                Text(
+                                    "Phone encoder limit: up to ${batch.maxParallel} at once. " +
+                                            "The rest start automatically when a slot frees.",
+                                    color = TextMuted,
+                                    fontSize = 11.sp
+                                )
                             }
                         }
                     }
@@ -739,7 +937,7 @@ class MainActivity : ComponentActivity() {
                             Switch(
                                 checked = enableCompression,
                                 onCheckedChange = { enableCompression = it },
-                                enabled = !busy,
+                                enabled = controlsEnabled,
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Bg,
                                     checkedTrackColor = Mint,
@@ -755,9 +953,9 @@ class MainActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                SelectChip("🎯  Target size", mode == 0, enabled = !busy) { mode = 0 }
-                                SelectChip("✨  Quality", mode == 1, enabled = !busy) { mode = 1 }
-                                SelectChip("🎛  Bitrate", mode == 2, enabled = !busy) { mode = 2 }
+                                SelectChip("🎯  Target size", mode == 0, enabled = controlsEnabled) { mode = 0 }
+                                SelectChip("✨  Quality", mode == 1, enabled = controlsEnabled) { mode = 1 }
+                                SelectChip("🎛  Bitrate", mode == 2, enabled = controlsEnabled) { mode = 2 }
                             }
 
                             // ---- Target size mode ----
@@ -775,7 +973,7 @@ class MainActivity : ComponentActivity() {
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        IconCircleButton("−", enabled = !busy) {
+                                        IconCircleButton("−", enabled = controlsEnabled) {
                                             targetMB = (targetMB - step).coerceIn(minMBf, maxMBf)
                                         }
                                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -787,7 +985,7 @@ class MainActivity : ComponentActivity() {
                                             )
                                             Text("target size", color = TextMuted, fontSize = 11.sp)
                                         }
-                                        IconCircleButton("+", enabled = !busy) {
+                                        IconCircleButton("+", enabled = controlsEnabled) {
                                             targetMB = (targetMB + step).coerceIn(minMBf, maxMBf)
                                         }
                                     }
@@ -795,7 +993,7 @@ class MainActivity : ComponentActivity() {
                                         value = targetMB.coerceIn(minMBf, maxMBf),
                                         onValueChange = { targetMB = it },
                                         valueRange = minMBf..maxMBf,
-                                        enabled = !busy,
+                                        enabled = controlsEnabled,
                                         colors = SliderDefaults.colors(
                                             thumbColor = Accent2,
                                             activeTrackColor = Accent,
@@ -812,7 +1010,7 @@ class MainActivity : ComponentActivity() {
                                                 percent = "${(frac * 100).roundToInt()}%",
                                                 size = TargetBitrate.formatSizeShort((mb * 1_000_000).toLong()),
                                                 modifier = Modifier.weight(1f),
-                                                enabled = !busy
+                                                enabled = controlsEnabled
                                             ) { targetMB = mb }
                                         }
                                     }
@@ -855,7 +1053,7 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Qualities.all.forEachIndexed { i, q ->
-                                        SelectChip(q.label, qualityIdx == i, enabled = !busy) { qualityIdx = i }
+                                        SelectChip(q.label, qualityIdx == i, enabled = controlsEnabled) { qualityIdx = i }
                                     }
                                 }
                                 Text(quality.desc, color = TextSecondary, fontSize = 12.sp)
@@ -892,15 +1090,15 @@ class MainActivity : ComponentActivity() {
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    SelectChip("AUTO • smart", bitrateAuto, enabled = !busy) { bitrateAuto = true }
-                                    SelectChip("MANUAL", !bitrateAuto, enabled = !busy) { bitrateAuto = false }
+                                    SelectChip("AUTO • smart", bitrateAuto, enabled = controlsEnabled) { bitrateAuto = true }
+                                    SelectChip("MANUAL", !bitrateAuto, enabled = controlsEnabled) { bitrateAuto = false }
                                 }
                                 Row(
                                     Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    IconCircleButton("−", enabled = !busy && !bitrateAuto) {
+                                    IconCircleButton("−", enabled = controlsEnabled && !bitrateAuto) {
                                         customMbps = (customMbps - 0.5f).coerceIn(0.2f, 100f)
                                         bitrateAuto = false
                                     }
@@ -918,7 +1116,7 @@ class MainActivity : ComponentActivity() {
                                             fontSize = 11.sp
                                         )
                                     }
-                                    IconCircleButton("+", enabled = !busy && !bitrateAuto) {
+                                    IconCircleButton("+", enabled = controlsEnabled && !bitrateAuto) {
                                         customMbps = (customMbps + 0.5f).coerceIn(0.2f, 100f)
                                         bitrateAuto = false
                                     }
@@ -927,7 +1125,7 @@ class MainActivity : ComponentActivity() {
                                     value = if (bitrateAuto) (manualBps / 1_000_000f).coerceIn(0.2f, 100f) else customMbps,
                                     onValueChange = { customMbps = it; bitrateAuto = false },
                                     valueRange = 0.2f..100f,
-                                    enabled = !busy,
+                                    enabled = controlsEnabled,
                                     colors = SliderDefaults.colors(
                                         thumbColor = Accent2,
                                         activeTrackColor = Accent,
@@ -972,7 +1170,7 @@ class MainActivity : ComponentActivity() {
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Resolutions.all.forEachIndexed { i, r ->
-                                    SelectChip(r.label, resIdx == i, enabled = !busy) { resIdx = i }
+                                    SelectChip(r.label, resIdx == i, enabled = controlsEnabled) { resIdx = i }
                                 }
                             }
                             FieldLabel("FRAME RATE")
@@ -981,7 +1179,7 @@ class MainActivity : ComponentActivity() {
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 fpsLabels.forEachIndexed { i, l ->
-                                    SelectChip(l, fpsIdx == i, enabled = !busy) { fpsIdx = i }
+                                    SelectChip(l, fpsIdx == i, enabled = controlsEnabled) { fpsIdx = i }
                                 }
                             }
                             Text(
@@ -994,9 +1192,9 @@ class MainActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                SelectChip("Auto • fastest", codecChoice == 0, enabled = !busy) { codecChoice = 0 }
-                                SelectChip("HEVC • smaller", codecChoice == 1, enabled = !busy) { codecChoice = 1 }
-                                SelectChip("AVC • compatible", codecChoice == 2, enabled = !busy) { codecChoice = 2 }
+                                SelectChip("Auto • fastest", codecChoice == 0, enabled = controlsEnabled) { codecChoice = 0 }
+                                SelectChip("HEVC • smaller", codecChoice == 1, enabled = controlsEnabled) { codecChoice = 1 }
+                                SelectChip("AVC • compatible", codecChoice == 2, enabled = controlsEnabled) { codecChoice = 2 }
                             }
                             Text(
                                 "Auto uses AVC, the fastest hardware encoder. HEVC makes smaller files at the same bitrate but encodes 2–3× slower.",
@@ -1012,11 +1210,11 @@ class MainActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                SelectChip("Keep original", audioChoice == 0, enabled = !busy) { audioChoice = 0 }
-                                SelectChip("192 kbps", audioChoice == 1, enabled = !busy) { audioChoice = 1 }
-                                SelectChip("128 kbps", audioChoice == 2, enabled = !busy) { audioChoice = 2 }
-                                SelectChip("96 kbps", audioChoice == 3, enabled = !busy) { audioChoice = 3 }
-                                SelectChip("🔇 Mute", audioChoice == 4, enabled = !busy) { audioChoice = 4 }
+                                SelectChip("Keep original", audioChoice == 0, enabled = controlsEnabled) { audioChoice = 0 }
+                                SelectChip("192 kbps", audioChoice == 1, enabled = controlsEnabled) { audioChoice = 1 }
+                                SelectChip("128 kbps", audioChoice == 2, enabled = controlsEnabled) { audioChoice = 2 }
+                                SelectChip("96 kbps", audioChoice == 3, enabled = controlsEnabled) { audioChoice = 3 }
+                                SelectChip("🔇 Mute", audioChoice == 4, enabled = controlsEnabled) { audioChoice = 4 }
                             }
                         }
                     }
@@ -1032,9 +1230,9 @@ class MainActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            SelectChip("Same as input", outChoice == 0, enabled = !busy) { outChoice = 0 }
-                            SelectChip("MP4", outChoice == 1, enabled = !busy) { outChoice = 1 }
-                            SelectChip("TS", outChoice == 2, enabled = !busy) { outChoice = 2 }
+                            SelectChip("Same as input", outChoice == 0, enabled = controlsEnabled) { outChoice = 0 }
+                            SelectChip("MP4", outChoice == 1, enabled = controlsEnabled) { outChoice = 1 }
+                            SelectChip("TS", outChoice == 2, enabled = controlsEnabled) { outChoice = 2 }
                         }
                         if (!enableCompression) {
                             Text(
@@ -1046,7 +1244,8 @@ class MainActivity : ComponentActivity() {
                     }
 
                     // ---------- RESULT / ERROR ----------
-                    err?.let { msg ->
+                    val taskError = singleTask?.takeIf { it.state == Compressor.TaskState.FAILED }?.error
+                    (taskError ?: err)?.let { msg ->
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(20.dp),
@@ -1060,7 +1259,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    outFile?.let { f ->
+                    val doneTask = singleTask?.takeIf { it.state == Compressor.TaskState.DONE }
+                    val doneFile = doneTask?.finalFile ?: outFile
+                    doneFile?.let { f ->
                         val outLen = f.length()
                         val ratio = if (inSize > 0 && outLen > 0) (outLen * 100 / inSize).toInt() else -1
                         SectionCard {
@@ -1096,7 +1297,8 @@ class MainActivity : ComponentActivity() {
                                     highlight = true
                                 )
                             }
-                            if (galleryNote != null) {
+                            val savedToGallery = doneTask?.savedToGallery ?: (galleryNote != null)
+                            if (savedToGallery) {
                                 Text(
                                     "📁 Saved to Movies/TurboSqueeze",
                                     color = Mint,
@@ -1135,148 +1337,426 @@ class MainActivity : ComponentActivity() {
                         Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (busy) {
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(22.dp),
-                                color = Surface1,
-                                border = BorderStroke(1.dp, Accent.copy(alpha = 0.35f))
-                            ) {
-                                Column(
-                                    Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(
-                                                "WORKING",
-                                                color = Accent2,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                letterSpacing = 1.5.sp
+                        when {
+                            batchMode -> {
+                                val batchActive = batch.isBusy ||
+                                        batch.jobs.any { it.state == BatchJobState.PAUSED }
+                                if (batchActive) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = Surface1,
+                                        border = BorderStroke(1.dp, Accent.copy(alpha = 0.35f))
+                                    ) {
+                                        Column(
+                                            Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(
+                                                        "BATCH",
+                                                        color = Accent2,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = 1.5.sp
+                                                    )
+                                                    Text(
+                                                        "${batch.doneCount} of ${batch.jobs.size} done",
+                                                        color = TextPrimary,
+                                                        fontSize = 22.sp,
+                                                        fontWeight = FontWeight.Black
+                                                    )
+                                                }
+                                                Column(horizontalAlignment = Alignment.End) {
+                                                    Text(
+                                                        "${batch.runningCount} encoding",
+                                                        color = Mint,
+                                                        fontSize = 11.sp
+                                                    )
+                                                    Text(
+                                                        "${batch.waitingCount} waiting",
+                                                        color = TextMuted,
+                                                        fontSize = 11.sp
+                                                    )
+                                                }
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = batch.overallProgress() / 100f,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(8.dp)
+                                                    .clip(RoundedCornerShape(4.dp)),
+                                                color = Mint,
+                                                trackColor = Color(0xFF1C2434)
                                             )
-                                            Row(verticalAlignment = Alignment.Bottom) {
+                                            Text(
+                                                "Up to ${batch.maxParallel} at once • phone encoder limit",
+                                                color = TextMuted,
+                                                fontSize = 10.sp
+                                            )
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
                                                 Text(
-                                                    "$progress",
-                                                    color = TextPrimary,
-                                                    fontSize = 30.sp,
-                                                    fontWeight = FontWeight.Black
+                                                    "You can leave the app.",
+                                                    color = TextMuted,
+                                                    fontSize = 10.sp
                                                 )
-                                                Text(
-                                                    "%",
-                                                    color = TextSecondary,
-                                                    fontSize = 14.sp,
-                                                    modifier = Modifier.padding(bottom = 5.dp)
-                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    if (batch.jobs.any {
+                                                            it.state == BatchJobState.PAUSED ||
+                                                                    (it.state == BatchJobState.FAILED && it.task != null)
+                                                        }
+                                                    ) {
+                                                        Text(
+                                                            "Resume all",
+                                                            color = Mint,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .clickable { batch.resumeAll() }
+                                                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                        )
+                                                    }
+                                                    Text(
+                                                        "Stop all",
+                                                        color = Amber,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .clickable { batch.pauseAll() }
+                                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                    )
+                                                    Text(
+                                                        "Cancel all",
+                                                        color = Danger,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .clickable { batch.cancelAll() }
+                                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                    )
+                                                }
                                             }
                                         }
-                                        Column(horizontalAlignment = Alignment.End) {
-                                            Text(
-                                                if (elapsedSec > 0) "${fmtElapsed(elapsedSec)} elapsed" else "starting…",
-                                                color = TextSecondary,
-                                                fontSize = 11.sp
-                                            )
-                                            Text(
-                                                when {
-                                                    progress >= 100 -> "finalizing…"
-                                                    etaSec > 0 -> "~${fmtElapsed(etaSec)} left"
-                                                    progress >= 2 -> "estimating…"
-                                                    else -> ""
-                                                },
-                                                color = TextMuted,
-                                                fontSize = 11.sp
-                                            )
-                                        }
                                     }
-                                    LinearProgressIndicator(
-                                        progress = progress / 100f,
+                                } else {
+                                    val batchCanStart = batch.jobs.isNotEmpty() &&
+                                            !batch.isBusy && !batchPaused && batch.loading == 0 &&
+                                            enableCompression && !busy && !singleHoldsControls
+                                    Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(8.dp)
-                                            .clip(RoundedCornerShape(4.dp)),
-                                        color = Mint,
-                                        trackColor = Color(0xFF1C2434)
-                                    )
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            status,
-                                            color = TextSecondary,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.weight(1f),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (writtenBytes > 0) {
-                                            Spacer(Modifier.width(8.dp))
-                                            val speedText = if (elapsedSec > 0) {
-                                                " • " + String.format(
-                                                    Locale.US,
-                                                    "%.1f MB/s",
-                                                    writtenBytes / 1_000_000.0 / elapsedSec
-                                                )
-                                            } else ""
-                                            Text(
-                                                TargetBitrate.formatSizeShort(writtenBytes) + speedText,
-                                                color = Mint,
-                                                fontSize = 11.sp,
-                                                maxLines = 1
+                                            .height(58.dp)
+                                            .clip(RoundedCornerShape(18.dp))
+                                            .background(
+                                                if (batchCanStart) Brush.horizontalGradient(
+                                                    listOf(Color(0xFF8B5CF6), Color(0xFF3B82F6), Color(0xFF22D3EE))
+                                                ) else SolidColor(Color(0xFF1A2131))
                                             )
-                                        }
-                                    }
-                                    Row(
-                                        Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .clickable(enabled = batchCanStart) {
+                                                status = "Batch started."
+                                                batch.startAll(currentSettings())
+                                            },
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Text(
-                                            "You can leave the app — it keeps running.",
-                                            color = TextMuted,
-                                            fontSize = 10.sp
+                                            if (batch.jobs.isEmpty()) "SELECT VIDEOS ABOVE"
+                                            else "⚡  START BATCH • ${batch.jobs.size} VIDEOS",
+                                            color = if (batchCanStart) Color.White else TextMuted,
+                                            fontWeight = FontWeight.Black,
+                                            fontSize = 15.sp,
+                                            letterSpacing = 0.5.sp
                                         )
-                                        Text(
-                                            "Cancel",
-                                            color = Amber,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable { runJob?.cancel() }
-                                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                                        )
+                                    }
+                                    Text(
+                                        if (!enableCompression) "Turn Compression ON for batch."
+                                        else "Each video keeps its own target/quality. Codec, audio and output are shared.",
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            singleActive -> {
+                                val t = singleTask
+                                if (t != null) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(22.dp),
+                                        color = Surface1,
+                                        border = BorderStroke(1.dp, Accent.copy(alpha = 0.35f))
+                                    ) {
+                                        Column(
+                                            Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(
+                                                        when (t.state) {
+                                                            Compressor.TaskState.PAUSED -> "PAUSED"
+                                                            Compressor.TaskState.FINALIZING -> "SAVING"
+                                                            Compressor.TaskState.FAILED -> "FAILED"
+                                                            else -> "WORKING"
+                                                        },
+                                                        color = when (t.state) {
+                                                            Compressor.TaskState.FAILED -> Danger
+                                                            Compressor.TaskState.PAUSED -> Amber
+                                                            else -> Accent2
+                                                        },
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = 1.5.sp
+                                                    )
+                                                    Row(verticalAlignment = Alignment.Bottom) {
+                                                        Text(
+                                                            "${t.progress}",
+                                                            color = TextPrimary,
+                                                            fontSize = 30.sp,
+                                                            fontWeight = FontWeight.Black
+                                                        )
+                                                        Text(
+                                                            "%",
+                                                            color = TextSecondary,
+                                                            fontSize = 14.sp,
+                                                            modifier = Modifier.padding(bottom = 5.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Column(horizontalAlignment = Alignment.End) {
+                                                    Text(
+                                                        "${fmtElapsed(t.elapsedSec)} elapsed",
+                                                        color = TextSecondary,
+                                                        fontSize = 11.sp
+                                                    )
+                                                    Text(
+                                                        when {
+                                                            t.state == Compressor.TaskState.PAUSED -> "paused — resume to continue"
+                                                            t.state == Compressor.TaskState.FINALIZING -> "saving to gallery…"
+                                                            t.state == Compressor.TaskState.FAILED -> "tap Resume to retry"
+                                                            t.resumed -> "resumed"
+                                                            t.etaSec > 0 -> "~${fmtElapsed(t.etaSec)} left"
+                                                            t.progress >= 2 -> "estimating…"
+                                                            else -> ""
+                                                        },
+                                                        color = TextMuted,
+                                                        fontSize = 11.sp
+                                                    )
+                                                }
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = t.progress / 100f,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(8.dp)
+                                                    .clip(RoundedCornerShape(4.dp)),
+                                                color = Mint,
+                                                trackColor = Color(0xFF1C2434)
+                                            )
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    status,
+                                                    color = TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    modifier = Modifier.weight(1f),
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (t.writtenBytes > 0) {
+                                                    Spacer(Modifier.width(8.dp))
+                                                    val realtime = if (t.elapsedSec > 0 && t.progress > 0 && t.job.durationMs > 0) {
+                                                        (t.job.durationMs * t.progress / 100.0 / 1000.0) / t.elapsedSec
+                                                    } else 0.0
+                                                    val realtimeText = if (realtime > 0) " • " + String.format(
+                                                        Locale.US, "%.1f× realtime", realtime
+                                                    ) else ""
+                                                    Text(
+                                                        TargetBitrate.formatSizeShort(t.writtenBytes) + realtimeText,
+                                                        color = Mint,
+                                                        fontSize = 11.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    if (t.state == Compressor.TaskState.PAUSED)
+                                                        "Partial file kept — Resume continues."
+                                                    else "Partial file is kept if you stop.",
+                                                    color = TextMuted,
+                                                    fontSize = 10.sp
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    if (t.state == Compressor.TaskState.PAUSED ||
+                                                        t.state == Compressor.TaskState.FAILED
+                                                    ) {
+                                                        Text(
+                                                            "Resume",
+                                                            color = Mint,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .clickable {
+                                                                    CompressService.start(this@MainActivity)
+                                                                    try {
+                                                                        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                                                                    } catch (_: Exception) {}
+                                                                    status = singleLabel
+                                                                    t.resume()
+                                                                }
+                                                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                        )
+                                                    }
+                                                    if (t.state == Compressor.TaskState.RUNNING) {
+                                                        Text(
+                                                            "Stop",
+                                                            color = Amber,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .clickable { t.stop() }
+                                                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                        )
+                                                    }
+                                                    if (t.state != Compressor.TaskState.FINALIZING) {
+                                                        Text(
+                                                            "Cancel",
+                                                            color = Danger,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .clickable { t.cancel() }
+                                                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(58.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(
-                                        if (canStart) Brush.horizontalGradient(
-                                            listOf(Color(0xFF8B5CF6), Color(0xFF3B82F6), Color(0xFF22D3EE))
-                                        ) else SolidColor(Color(0xFF1A2131))
+
+                            busy -> {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(22.dp),
+                                    color = Surface1,
+                                    border = BorderStroke(1.dp, Accent.copy(alpha = 0.35f))
+                                ) {
+                                    Column(
+                                        Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    "CONVERTING",
+                                                    color = Accent2,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.5.sp
+                                                )
+                                                Text(
+                                                    "$progress%",
+                                                    color = TextPrimary,
+                                                    fontSize = 28.sp,
+                                                    fontWeight = FontWeight.Black
+                                                )
+                                            }
+                                            Column(horizontalAlignment = Alignment.End) {
+                                                Text(
+                                                    "${fmtElapsed(elapsedSec)} elapsed",
+                                                    color = TextSecondary,
+                                                    fontSize = 11.sp
+                                                )
+                                                Text(
+                                                    if (etaSec > 0) "~${fmtElapsed(etaSec)} left" else "estimating…",
+                                                    color = TextMuted,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = progress / 100f,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(8.dp)
+                                                .clip(RoundedCornerShape(4.dp)),
+                                            color = Mint,
+                                            trackColor = Color(0xFF1C2434)
+                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                status,
+                                                color = TextSecondary,
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "Cancel",
+                                                color = Danger,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable { runJob?.cancel() }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            else -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(58.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(
+                                            if (canStart) Brush.horizontalGradient(
+                                                listOf(Color(0xFF8B5CF6), Color(0xFF3B82F6), Color(0xFF22D3EE))
+                                            ) else SolidColor(Color(0xFF1A2131))
+                                        )
+                                        .clickable(enabled = canStart) { startCompression() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        startLabel,
+                                        color = if (canStart) Color.White else TextMuted,
+                                        fontWeight = FontWeight.Black,
+                                        fontSize = 15.sp,
+                                        letterSpacing = 0.5.sp
                                     )
-                                    .clickable(enabled = canStart) { startCompression() },
-                                contentAlignment = Alignment.Center
-                            ) {
+                                }
                                 Text(
-                                    startLabel,
-                                    color = if (canStart) Color.White else TextMuted,
-                                    fontWeight = FontWeight.Black,
-                                    fontSize = 15.sp,
-                                    letterSpacing = 0.5.sp
+                                    status,
+                                    color = TextMuted,
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                             }
-                            Text(
-                                status,
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth()
-                            )
                         }
                     }
                 }
@@ -1308,27 +1788,7 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Exception) {}
         if (name.isNullOrBlank()) name = uri.lastPathSegment?.substringAfterLast('/')
-        name = cleanDisplayName(name)
         return name to size
-    }
-
-    /** Some providers return names with auth tokens / query junk glued on
-     * (e.g. "clip.mp4token=ab12..."). Keep it human: cut at the real video
-     * extension, then middle-truncate anything still absurd. */
-    private fun cleanDisplayName(raw: String?): String? {
-        if (raw.isNullOrBlank()) return raw
-        var n = raw.trim().substringBefore('?')
-        val tok = n.indexOf("token=")
-        if (tok > 0) n = n.substring(0, tok).trimEnd()
-        val m = Regex("""(?i)\.(mp4|mkv|mov|m2ts|mts|ts|webm|3gp)\b""").find(n)
-        if (m != null) n = n.substring(0, m.range.last + 1)
-        if (n.length > 48) {
-            val dot = n.lastIndexOf('.')
-            val ext = if (dot > 0 && n.length - dot <= 6) n.substring(dot) else ""
-            val head = (48 - ext.length - 1).coerceAtLeast(10)
-            n = n.take(head) + "…" + ext
-        }
-        return n
     }
 
     private fun loadThumbnail(uri: Uri): Bitmap? {
@@ -1666,4 +2126,309 @@ private fun StatBox(
             maxLines = 1
         )
     }
+}
+
+// ==================== BATCH ITEM CARD ====================
+
+@Composable
+private fun BatchItemCard(
+    job: BatchJob,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onRemove: () -> Unit,
+    onStop: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onOpen: (File) -> Unit,
+    onShare: (File) -> Unit
+) {
+    val editable = job.state == BatchJobState.READY ||
+            job.state == BatchJobState.FAILED ||
+            job.state == BatchJobState.CANCELED
+    val quality = Qualities.all[job.qualityIdx.coerceIn(0, Qualities.all.lastIndex)]
+    val resLabel = Resolutions.all[job.resIdx.coerceIn(0, Resolutions.all.lastIndex)].label
+    val fpsLabel = listOf("Original", "60 fps", "30 fps", "24 fps")[job.fpsIdx.coerceIn(0, 3)]
+    val baseSummary = when (job.mode) {
+        1 -> "Quality ${quality.label}"
+        2 -> "Batch bitrate"
+        else -> "Target ${TargetBitrate.formatSizeShort(job.targetBytes)}"
+    }
+    val summary = "$baseSummary • $resLabel • $fpsLabel"
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = Surface2,
+        border = BorderStroke(1.dp, Stroke)
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("🎬", fontSize = 22.sp)
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        job.name,
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${TargetBitrate.formatSizeShort(job.inSize)} • ${fmtDurCard(job.durationMs)}",
+                        color = TextMuted,
+                        fontSize = 10.sp
+                    )
+                }
+                val stateText = when (job.state) {
+                    BatchJobState.DONE -> "✅"
+                    BatchJobState.FAILED -> "⚠️"
+                    BatchJobState.CANCELED -> "Canceled"
+                    BatchJobState.WAITING -> "Waiting"
+                    BatchJobState.RUNNING -> "Encoding"
+                    BatchJobState.PAUSED -> "Paused"
+                    BatchJobState.FINALIZING -> "Saving"
+                    BatchJobState.READY -> "Ready"
+                }
+                Text(
+                    stateText,
+                    color = when (job.state) {
+                        BatchJobState.DONE -> Mint
+                        BatchJobState.FAILED -> Danger
+                        BatchJobState.PAUSED -> Amber
+                        BatchJobState.RUNNING -> Accent2
+                        else -> TextMuted
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                if (job.state != BatchJobState.RUNNING && job.state != BatchJobState.FINALIZING) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "✕",
+                        color = TextMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onRemove() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            if (editable) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        summary,
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SelectChip("Customize", expanded, enabled = true) { onToggle() }
+                }
+                if (expanded) {
+                    FieldLabel("METHOD")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SelectChip("Target size", job.mode == 0) { job.mode = 0 }
+                        SelectChip("Quality", job.mode == 1) { job.mode = 1 }
+                        SelectChip("Bitrate", job.mode == 2) { job.mode = 2 }
+                    }
+                    if (job.mode == 0) {
+                        val bounds = TargetBitrate.sizeBounds(job.inSize)
+                        val minMb = bounds.first / 1_000_000f
+                        val maxMb = (bounds.second / 1_000_000f).coerceAtLeast(minMb + 0.5f)
+                        val step = maxOf(1f, (maxMb - minMb) / 50f)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            IconCircleButton("−") {
+                                job.targetMb = (job.targetMb - step).coerceIn(minMb, maxMb)
+                            }
+                            Text(
+                                TargetBitrate.formatSizeShort(job.targetBytes),
+                                color = TextPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                            IconCircleButton("+") {
+                                job.targetMb = (job.targetMb + step).coerceIn(minMb, maxMb)
+                            }
+                        }
+                        Slider(
+                            value = job.targetMb.coerceIn(minMb, maxMb),
+                            onValueChange = { job.targetMb = it },
+                            valueRange = minMb..maxMb,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Accent2,
+                                activeTrackColor = Accent,
+                                inactiveTrackColor = Color(0xFF1C2434)
+                            )
+                        )
+                    }
+                    if (job.mode == 1) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Qualities.all.forEachIndexed { i, q ->
+                                SelectChip(q.label, job.qualityIdx == i) { job.qualityIdx = i }
+                            }
+                        }
+                    }
+                    if (job.mode == 2) {
+                        Text(
+                            "Uses the batch Bitrate setting above (Auto or Manual).",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                    FieldLabel("RESOLUTION")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Resolutions.all.forEachIndexed { i, r ->
+                            SelectChip(r.label, job.resIdx == i) { job.resIdx = i }
+                        }
+                    }
+                    FieldLabel("FRAME RATE")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("Original", "60 fps", "30 fps", "24 fps").forEachIndexed { i, l ->
+                            SelectChip(l, job.fpsIdx == i) { job.fpsIdx = i }
+                        }
+                    }
+                }
+            }
+
+            when (job.state) {
+                BatchJobState.WAITING -> {
+                    Text(
+                        "Waiting for a hardware encoder — starts automatically.",
+                        color = Amber,
+                        fontSize = 11.sp
+                    )
+                }
+                BatchJobState.RUNNING -> {
+                    LinearProgressIndicator(
+                        progress = job.progress / 100f,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = Mint,
+                        trackColor = Color(0xFF1C2434)
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${job.progress}% • ${TargetBitrate.formatSizeShort(job.written)}",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "Stop",
+                            color = Amber,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onStop() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                        Text(
+                            "Cancel",
+                            color = Danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onCancel() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                BatchJobState.PAUSED -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Paused at ${job.progress}% • partial file kept",
+                            color = Amber,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            "Resume",
+                            color = Mint,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onResume() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                        Text(
+                            "Cancel",
+                            color = Danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onCancel() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                BatchJobState.FINALIZING -> {
+                    Text("Saving to Movies/TurboSqueeze…", color = Accent2, fontSize = 11.sp)
+                }
+                BatchJobState.DONE -> {
+                    val out = job.output
+                    val galleryText = if (job.savedToGallery) " • saved to gallery" else ""
+                    Text(
+                        "Done • ${TargetBitrate.formatSizeShort(out?.length() ?: 0L)}$galleryText",
+                        color = Mint,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (out != null) {
+                            SelectChip("Open", true) { onOpen(out) }
+                            SelectChip("Share", false) { onShare(out) }
+                        }
+                    }
+                }
+                BatchJobState.FAILED -> {
+                    Text(
+                        job.error ?: "Failed",
+                        color = Danger,
+                        fontSize = 11.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (job.task != null) {
+                            SelectChip("Resume", true) { onResume() }
+                        }
+                        SelectChip("Cancel", false) { onCancel() }
+                    }
+                }
+                BatchJobState.CANCELED -> {
+                    Text("Canceled — partial files deleted.", color = TextMuted, fontSize = 11.sp)
+                    SelectChip("Remove", false) { onRemove() }
+                }
+                else -> {}
+            }
+        }
+    }
+}
+
+private fun fmtDurCard(ms: Long): String {
+    if (ms <= 0) return "?"
+    val s = ms / 1000
+    return String.format(Locale.US, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
 }
