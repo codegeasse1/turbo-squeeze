@@ -1308,7 +1308,27 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Exception) {}
         if (name.isNullOrBlank()) name = uri.lastPathSegment?.substringAfterLast('/')
+        name = cleanDisplayName(name)
         return name to size
+    }
+
+    /** Some providers return names with auth tokens / query junk glued on
+     * (e.g. "clip.mp4token=ab12..."). Keep it human: cut at the real video
+     * extension, then middle-truncate anything still absurd. */
+    private fun cleanDisplayName(raw: String?): String? {
+        if (raw.isNullOrBlank()) return raw
+        var n = raw.trim().substringBefore('?')
+        val tok = n.indexOf("token=")
+        if (tok > 0) n = n.substring(0, tok).trimEnd()
+        val m = Regex("""(?i)\.(mp4|mkv|mov|m2ts|mts|ts|webm|3gp)\b""").find(n)
+        if (m != null) n = n.substring(0, m.range.last + 1)
+        if (n.length > 48) {
+            val dot = n.lastIndexOf('.')
+            val ext = if (dot > 0 && n.length - dot <= 6) n.substring(dot) else ""
+            val head = (48 - ext.length - 1).coerceAtLeast(10)
+            n = n.take(head) + "…" + ext
+        }
+        return n
     }
 
     private fun loadThumbnail(uri: Uri): Bitmap? {
