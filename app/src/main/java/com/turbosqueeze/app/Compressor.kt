@@ -285,6 +285,7 @@ object Compressor {
                                 part.copyTo(finalFile, overwrite = true)
                                 try { part.delete() } catch (_: Exception) {}
                             }
+                            Unit
                         }
                     }
                 } catch (e: Exception) {
