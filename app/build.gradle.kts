@@ -15,6 +15,31 @@ android {
         versionName = "1.0.0"
     }
 
+    // Per-ABI APKs: arm64-v8a (modern phones), armeabi-v7a (old 32-bit), universal.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            isUniversalApk = true
+        }
+    }
+
+    // Release signing: uses the repo's signing key (GitHub secrets:
+    // SIGNING_KEY keystore, KEY_STORE_PASSWORD, ALIAS, KEY_PASSWORD).
+    // Falls back to the debug key when building locally without the key.
+    val releaseKs = file(System.getenv("KEYSTORE_FILE") ?: "turbo-release.jks")
+    signingConfigs {
+        create("release") {
+            if (releaseKs.exists()) {
+                storeFile = releaseKs
+                storePassword = System.getenv("KEY_STORE_PASSWORD")
+                keyAlias = System.getenv("ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -22,9 +47,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release with debug key so GitHub Release APK is directly installable.
-            // Maintainer can replace with real keystore for Play releases.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (releaseKs.exists()) signingConfigs.getByName("release")
+            else signingConfigs.getByName("debug")
         }
         debug {
             applicationIdSuffix = ".debug"
