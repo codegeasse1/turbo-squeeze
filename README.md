@@ -17,13 +17,16 @@ Typical result on Dimensity 920:
 ## Features
 
 - Pick any video (MP4, TS/MTS/M2TS, MKV, WEBM, MOV, 3GP)
-- **3 methods:** Target size (adaptive to YOUR file — 15 MB video offers ~1–15 MB, 8 GB video up to 8 GB, +25/50/75% chips) / Quality presets (Ultra→Tiny) / Manual bitrate (0.2–100 Mbps + live estimate)
+- **Premium glass UI** with a real video thumbnail, compact one-line filename and metadata chips
+- **3 methods:** Target size (adaptive to YOUR file — 15 MB video offers ~1–15 MB, 8 GB video up to 95% of the source) / Quality presets (Ultra→Tiny, each a fraction of the source bitrate) / Manual bitrate (0.2–100 Mbps + live estimate)
+- **Never bigger:** a hard bitrate ceiling of 90% of the source file's real bitrate. Ultra, 50%, manual, any combination — the output always shrinks
 - **Resolution:** Original, 4K, 2K, 1080p, 720p, 480p, 360p — aspect kept, never upscaled
 - **Frame rate cap:** Original / 60 / 30 / 24 fps
-- **Codec:** Auto / HEVC H.265 (smallest) / AVC H.264 (max compatibility)
+- **Codec:** Auto (AVC — fastest) / HEVC H.265 (smaller, 2–3× slower) / AVC H.264 (max compatibility)
 - **Audio:** Keep original (passthrough) / 192 / 128 / 96 kbps / Mute
 - **Output format:** Same as input / MP4 / TS. Any-to-any via fast remux.
 - **Compression ON/OFF:** OFF = instant conversion, same size, no quality loss.
+- Live progress: percent, elapsed, ETA, MB written and MB/s (progress is polled on the main looper, so it actually moves)
 - Live summary: bitrate, output dims, estimated size, shrink %, low-bitrate warnings
 - Foreground-service + wakelock + progress notification (survives 30-min jobs)
 - Open / Share result
