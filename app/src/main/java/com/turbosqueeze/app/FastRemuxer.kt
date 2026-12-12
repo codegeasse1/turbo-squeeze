@@ -69,7 +69,8 @@ object FastRemuxer {
         while (true) {
             val track = ex.sampleTrackIndex
             if (track < 0) break
-            val outTrack = trackMap[track] ?: run { ex.advance(); continue }
+            val outTrack = trackMap[track]
+            if (outTrack == null) { ex.advance(); continue }
             info.offset = 0
             info.size = ex.readSampleData(buf, 0)
             if (info.size < 0) break
