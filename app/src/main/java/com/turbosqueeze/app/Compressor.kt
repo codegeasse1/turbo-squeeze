@@ -16,7 +16,6 @@ import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
-import androidx.media3.transformer.TransformationRequest
 import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -59,11 +58,6 @@ object Compressor {
             CodecPref.AUTO -> if (deviceSupportsHevc()) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
         }
 
-        val req = TransformationRequest.Builder()
-            .setVideoMimeType(videoMime)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .build()
-
         val encoderFactory = DefaultEncoderFactory.Builder(ctx)
             .setRequestedVideoEncoderSettings(
                 androidx.media3.transformer.VideoEncoderSettings.Builder()
@@ -81,8 +75,8 @@ object Compressor {
 
         val effects = if (job.applyResize && job.outWidth > 0 && job.outHeight > 0) {
             Effects(
-                listOf(Presentation.createForWidthAndHeight(job.outWidth, job.outHeight, Presentation.LAYOUT_SCALE_TO_FIT)),
-                emptyList()
+                emptyList(),
+                listOf(Presentation.createForWidthAndHeight(job.outWidth, job.outHeight, Presentation.LAYOUT_SCALE_TO_FIT))
             )
         } else {
             Effects.EMPTY
@@ -106,7 +100,8 @@ object Compressor {
         }
 
         val transformer = Transformer.Builder(ctx)
-            .setTransformationRequest(req)
+            .setVideoMimeType(videoMime)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
             .setEncoderFactory(encoderFactory)
             .addListener(listener)
             .build()
