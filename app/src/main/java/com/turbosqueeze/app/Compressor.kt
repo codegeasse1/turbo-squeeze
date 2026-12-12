@@ -17,10 +17,10 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -44,7 +44,9 @@ object Compressor {
         val applyResize: Boolean,
         val frameRate: Int = 0, // 0 = keep original, else max fps cap
         val removeAudio: Boolean = false,
-        val keepAudioOriginal: Boolean = false
+        val keepAudioOriginal: Boolean = false,
+        /** Expected output bytes, used only to estimate progress if the codec API is silent. */
+        val expectedBytes: Long = 0L
     )
 
     @OptIn(UnstableApi::class)
@@ -53,17 +55,19 @@ object Compressor {
         inUri: Uri,
         outMp4Path: String,
         job: EncodeJob,
-        onProgress: (pct: Int, fps: Float) -> Unit
+        onProgress: (pct: Int, writtenBytes: Long) -> Unit
     ) = withContext(Dispatchers.Main) {
         val videoMime = when (job.codecPref) {
             CodecPref.HEVC -> MimeTypes.VIDEO_H265
             CodecPref.AVC -> MimeTypes.VIDEO_H264
-            CodecPref.AUTO -> if (deviceSupportsHevc()) MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+            // AUTO = fastest. Hardware AVC encoders are typically 2-3x faster than
+            // hardware HEVC on mid-range phones. Users can still pick HEVC explicitly.
+            CodecPref.AUTO -> MimeTypes.VIDEO_H264
         }
 
         val encBuilder = DefaultEncoderFactory.Builder(ctx)
             .setRequestedVideoEncoderSettings(
-                androidx.media3.transformer.VideoEncoderSettings.Builder()
+                VideoEncoderSettings.Builder()
                     .setBitrate(job.videoBitrate)
                     .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                     .build()
@@ -117,27 +121,37 @@ object Compressor {
             .build()
 
         File(outMp4Path).parentFile?.mkdirs()
-        // remove stale output
         try { File(outMp4Path).delete() } catch (_: Exception) {}
 
         transformer.start(edited, outMp4Path)
 
+        // IMPORTANT: Transformer.getProgress() must be called on the same thread
+        // the Transformer was created on (the app main looper). Polling it from
+        // Dispatchers.Default threw silently before, which is why the old UI sat
+        // at "Working... 0%" and only jumped to done at the end.
         val holder = ProgressHolder()
-        val poll: kotlinx.coroutines.Job = launch(Dispatchers.Default) {
-            var lastT = System.currentTimeMillis()
-            var lastP = 0
+        var lastPct = 0
+        val poll = launch(Dispatchers.Main) {
             while (isActive) {
+                var pct = 0
                 try {
                     transformer.getProgress(holder)
-                    val p = holder.progress
-                    val now = System.currentTimeMillis()
-                    // crude fps estimate not available from API; report -1 and let UI show % + MB
-                    withContext(Dispatchers.Main) { onProgress(p, -1f) }
-                    if (p >= 100) break
-                } catch (_: Exception) {}
-                delay(300)
+                    pct = holder.progress.coerceIn(0, 100)
+                } catch (_: Throwable) {}
+
+                val written = try { File(outMp4Path).length() } catch (_: Exception) { 0L }
+                if (pct <= 0 && job.expectedBytes > 0 && written > 0) {
+                    pct = ((written * 100) / job.expectedBytes).toInt().coerceIn(0, 99)
+                }
+                if (pct < lastPct) pct = lastPct
+                lastPct = pct
+                onProgress(pct, written)
+
+                if (done.isCompleted) break
+                delay(250)
             }
         }
+
         try {
             done.await()
         } catch (e: CancellationException) {
@@ -149,7 +163,7 @@ object Compressor {
             poll.cancel()
         }
         jobError?.let { throw it }
-        onProgress(100, -1f)
+        onProgress(100, try { File(outMp4Path).length() } catch (_: Exception) { 0L })
     }
 
     fun deviceSupportsHevc(): Boolean {
