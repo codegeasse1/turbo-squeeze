@@ -35,7 +35,7 @@ object Compressor {
 
     enum class CodecPref { AUTO, HEVC, AVC }
 
-    data class Job(
+    data class EncodeJob(
         val videoBitrate: Int,
         val audioBitrate: Int,
         val codecPref: CodecPref,
@@ -49,7 +49,7 @@ object Compressor {
         ctx: Context,
         inUri: Uri,
         outMp4Path: String,
-        job: Job,
+        job: EncodeJob,
         onProgress: (pct: Int, fps: Float) -> Unit
     ) = withContext(Dispatchers.Main) {
         val videoMime = when (job.codecPref) {
@@ -113,7 +113,7 @@ object Compressor {
         transformer.start(edited, outMp4Path)
 
         val holder = ProgressHolder()
-        val poll: Job = launch(Dispatchers.Default) {
+        val poll: kotlinx.coroutines.Job = launch(Dispatchers.Default) {
             var lastT = System.currentTimeMillis()
             var lastP = 0
             while (isActive) {
