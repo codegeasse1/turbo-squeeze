@@ -14,6 +14,16 @@ Typical result on Dimensity 920:
 
 > FFmpeg `libx264` 4K software on the same chip is ~5–12 fps (2–3 hours for 30 min). That is why this app does not use it.
 
+## Screenshots
+
+| Hero — pick a video | Target size | Quality presets |
+|---|---|---|
+| ![](docs/screenshots/01-hero.jpg) | ![](docs/screenshots/02-target-size.jpg) | ![](docs/screenshots/03-quality.jpg) |
+
+| Manual bitrate | Picture (resolution / fps / codec) | Audio + output |
+|---|---|---|
+| ![](docs/screenshots/04-bitrate.jpg) | ![](docs/screenshots/05-picture.jpg) | ![](docs/screenshots/06-audio-output.jpg) |
+
 ## Features
 
 - Pick any video (MP4, TS/MTS/M2TS, MKV, WEBM, MOV, 3GP)
