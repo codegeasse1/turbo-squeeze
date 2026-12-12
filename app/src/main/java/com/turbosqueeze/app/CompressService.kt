@@ -23,7 +23,7 @@ class CompressService : Service() {
         @Suppress("DEPRECATION")
         val wl = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TurboSqueeze:compress")
-        wl.acquire(60 * 60 * 1000L) // up to 1h, released on destroy
+        wl.acquire(6 * 60 * 60 * 1000L) // up to 6h for batches, released on destroy
         wake = wl
     }
 
