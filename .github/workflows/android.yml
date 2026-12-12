@@ -50,9 +50,9 @@ jobs:
       - name: Rename APKs
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/TurboSqueeze-arm64-v2.0.apk
-          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/TurboSqueeze-armv7-v2.0.apk
-          cp app/build/outputs/apk/release/app-universal-release.apk dist/TurboSqueeze-universal-v2.0.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/TurboSqueeze-arm64-v2.0.1.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/TurboSqueeze-armv7-v2.0.1.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk dist/TurboSqueeze-universal-v2.0.1.apk
           ls -lh dist/
 
       - name: Upload artifacts
@@ -77,16 +77,16 @@ jobs:
       - name: Create / update Release v1.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.0
-          name: TurboSqueeze v2.0.0 — superfast hardware compressor
+          tag_name: v2.0.1
+          name: TurboSqueeze v2.0.1 — superfast hardware compressor
           body: |
-            TurboSqueeze v2.0.0 — superfast HARDWARE video compressor (no FFmpeg software encode).
+            TurboSqueeze v2.0.1 — superfast HARDWARE video compressor (no FFmpeg software encode).
 
             Which APK? arm64 fits almost all modern phones (incl. Dimensity 920). armv7 is for old 32-bit devices. Universal works everywhere but is bigger.
 
-            - TurboSqueeze-arm64-v2.0.apk ← most phones, download this
-            - TurboSqueeze-armv7-v2.0.apk ← old 32-bit phones
-            - TurboSqueeze-universal-v2.0.apk ← works on all devices
+            - TurboSqueeze-arm64-v2.0.1.apk ← most phones, download this
+            - TurboSqueeze-armv7-v2.0.1.apk ← old 32-bit phones
+            - TurboSqueeze-universal-v2.0.1.apk ← works on all devices
 
             - Adaptive target size + Quality presets + Manual bitrate (Auto = same as input)
             - Resolutions Original/4K/2K/1080p/720p/480p/360p, FPS cap, HEVC/AVC, audio incl. mute
