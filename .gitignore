@@ -5,6 +5,7 @@ local.properties
 .DS_Store
 /build/
 /app/build/
+app/turbo-release.jks
 captures/
 .externalNativeBuild/
 .cxx/
