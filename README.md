@@ -17,15 +17,16 @@ Typical result on Dimensity 920:
 ## Features
 
 - Pick any video (MP4, TS/MTS/M2TS, MKV, WEBM, MOV, 3GP)
-- **Target-size slider:** 0.3 GB – 4.0 GB in 0.1 GB steps, with −/+ steppers and quick chips (1.0 / 1.5 / 2.0 GB). Computed video bitrate shown live.
-  - Example: 30 min → 2.0 GB ⇒ ~8.9 Mbit/s total ⇒ ~8.7 Mbit/s video + 128 kbit/s audio
-- **Output format:** Same as input / MP4 / TS / WEBM. Any-to-any via fast remux.
+- **3 methods:** Target size (adaptive to YOUR file — 15 MB video offers ~1–15 MB, 8 GB video up to 8 GB, +25/50/75% chips) / Quality presets (Ultra→Tiny) / Manual bitrate (0.2–100 Mbps + live estimate)
+- **Resolution:** Original, 4K, 2K, 1080p, 720p, 480p, 360p — aspect kept, never upscaled
+- **Frame rate cap:** Original / 60 / 30 / 24 fps
+- **Codec:** Auto / HEVC H.265 (smallest) / AVC H.264 (max compatibility)
+- **Audio:** Keep original (passthrough) / 192 / 128 / 96 kbps / Mute
+- **Output format:** Same as input / MP4 / TS. Any-to-any via fast remux.
 - **Compression ON/OFF:** OFF = instant conversion, same size, no quality loss.
-- Codec: Auto / HEVC H.265 (best for 4K→2 GB) / AVC H.264 (max compatibility)
-- Smart 1440p toggle (huge speedup, recommended), keep-original-resolution default
+- Live summary: bitrate, output dims, estimated size, shrink %, low-bitrate warnings
 - Foreground-service + wakelock + progress notification (survives 30-min jobs)
-- Live progress: %, MB written, fps, ETA, cancel
-- Open / Share result, copy info
+- Open / Share result
 
 ## How target size works
 
