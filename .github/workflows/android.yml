@@ -34,17 +34,25 @@ jobs:
         with:
           gradle-version: '8.10'
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --stacktrace
+      - name: Decode signing keystore
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: echo "$SIGNING_KEY" | base64 --decode > app/turbo-release.jks
 
-      - name: Build release APK (debug-signed, installable)
+      - name: Build release APKs (arm64, armv7, universal)
+        env:
+          KEYSTORE_FILE: turbo-release.jks
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle :app:assembleRelease --stacktrace
 
       - name: Rename APKs
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/TurboSqueeze-debug-v1.0.apk || true
-          cp app/build/outputs/apk/release/app-release.apk dist/TurboSqueeze-v1.0.apk || true
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/TurboSqueeze-arm64-v1.0.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/TurboSqueeze-armv7-v1.0.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk dist/TurboSqueeze-universal-v1.0.apk
           ls -lh dist/
 
       - name: Upload artifacts
@@ -74,13 +82,17 @@ jobs:
           body: |
             TurboSqueeze v1.0.0 — superfast HARDWARE video compressor (no FFmpeg software encode).
 
-            Install: download TurboSqueeze-v1.0.apk on your phone and open it (allow install from unknown sources).
+            Which APK? arm64 fits almost all modern phones (incl. Dimensity 920). armv7 is for old 32-bit devices. Universal works everywhere but is bigger.
 
-            - Target-size slider 0.3–4.0 GB (0.1 steps) with -/+ steppers
+            - TurboSqueeze-arm64-v1.0.apk ← most phones, download this
+            - TurboSqueeze-armv7-v1.0.apk ← old 32-bit phones
+            - TurboSqueeze-universal-v1.0.apk ← works on all devices
+
+            - Adaptive target size + Quality presets + Manual bitrate (Auto = same as input)
+            - Resolutions Original/4K/2K/1080p/720p/480p/360p, FPS cap, HEVC/AVC, audio incl. mute
             - Same-as-input / MP4 / TS output, any-to-any fast remux
             - Compression OFF = instant conversion, same size
-            - HEVC (best for 4K→2GB) / AVC / Auto + Smart 1440p turbo mode
-            - Foreground service + progress notification for long 30-min jobs
+            - Saves to Movies/TurboSqueeze (gallery)
           files: dist/*.apk
           draft: false
           prerelease: false
