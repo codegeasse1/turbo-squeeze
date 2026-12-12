@@ -401,7 +401,7 @@ class MainActivity : ComponentActivity() {
                                 status = "Hardware encoding ${TargetBitrate.formatBitrate(pl.videoBitrate)}…"
                                 Compressor.compress(
                                     this@MainActivity, uri, tmpMp4.absolutePath,
-                                    Compressor.Job(pl.videoBitrate, pl.audioBitrate, codecPref, pl.outWidth, pl.outHeight, applyResize)
+                                    Compressor.EncodeJob(pl.videoBitrate, pl.audioBitrate, codecPref, pl.outWidth, pl.outHeight, applyResize)
                                 ) { pct, _ ->
                                     progress = if (outExt == "ts") (pct * 85 / 100) else pct
                                     val el = (System.currentTimeMillis() - t0) / 1000
