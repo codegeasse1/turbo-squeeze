@@ -97,6 +97,8 @@ class MainActivity : ComponentActivity() {
         var qualityIdx by remember { mutableIntStateOf(2) }
         // Manual bitrate (Mbps)
         var customMbps by remember { mutableFloatStateOf(8f) }
+        var bitrateAuto by remember { mutableStateOf(true) }
+        var galleryNote by remember { mutableStateOf<String?>(null) }
 
         // Picture
         var resIdx by remember { mutableIntStateOf(0) }
@@ -151,15 +153,25 @@ class MainActivity : ComponentActivity() {
                         targetMB = (def / 1_000_000f).coerceIn(
                             bounds.first / 1_000_000f, bounds.second / 1_000_000f
                         )
-                        // Sensible default bitrate for manual mode by resolution
-                        val longer = maxOf(p?.width ?: 0, p?.height ?: 0)
-                        customMbps = when {
-                            longer >= 3000 -> 20f
-                            longer >= 1900 -> 10f
-                            longer >= 1200 -> 6f
-                            longer >= 800 -> 3f
-                            else -> 1.5f
+                        // Sensible default bitrate for manual mode = input's own bitrate
+                        val durS = if (p != null && p.durationMs > 0) p.durationMs / 1000.0 else 0.0
+                        val probeB = p?.videoBitrate ?: 0
+                        val estB = if (probeB > 200_000) probeB
+                        else if (durS > 0 && sz > 0) ((sz * 8 / durS) * 0.92).toInt() else 0
+                        if (estB > 0) {
+                            customMbps = (estB / 1_000_000f).coerceIn(0.2f, 100f)
+                        } else {
+                            val longer = maxOf(p?.width ?: 0, p?.height ?: 0)
+                            customMbps = when {
+                                longer >= 3000 -> 20f
+                                longer >= 1900 -> 10f
+                                longer >= 1200 -> 6f
+                                longer >= 800 -> 3f
+                                else -> 1.5f
+                            }
                         }
+                        bitrateAuto = true
+                        galleryNote = null
                         status = if (p != null && p.durationMs > 0) "Ready — ${fmtDur(p.durationMs)} • ${p.width}x${p.height}"
                         else "Ready — tap Compress."
                     }
@@ -190,6 +202,14 @@ class MainActivity : ComponentActivity() {
         val muted = audioChoice == 4
         val keepAudio = audioChoice == 0
         val selAudioBps = if (muted) 0 else audioKbps * 1000
+        // Input's own video bitrate: probed value if sane, else estimated from size/duration.
+        val inputVideoBps: Int = remember(p, inSize) {
+            val durSec = if (p != null && p.durationMs > 0) p.durationMs / 1000.0 else 0.0
+            val probeB = p?.videoBitrate ?: 0
+            if (probeB > 200_000) probeB
+            else if (durSec > 0 && inSize > 0) ((inSize * 8 / durSec) * 0.92).toInt()
+            else 0
+        }
 
         // size-mode plan
         val sizePlan: TargetBitrate.Plan? = remember(p, targetMB, enableCompression, selAudioBps) {
@@ -208,7 +228,7 @@ class MainActivity : ComponentActivity() {
             !enableCompression -> 0
             mode == 0 -> sizePlan?.videoBitrate ?: 0
             mode == 1 -> qualityBps
-            else -> (customMbps * 1_000_000).roundToInt()
+            else -> if (bitrateAuto && inputVideoBps > 0) inputVideoBps else (customMbps * 1_000_000).roundToInt()
         }
         val estBytes: Long = remember(effVideoBps, selAudioBps, p) {
             if (!enableCompression || p == null || p.durationMs <= 0 || effVideoBps <= 0) 0L
@@ -296,6 +316,12 @@ class MainActivity : ComponentActivity() {
 
                         // ---- Target size mode (adaptive) ----
                         if (mode == 0) {
+                            if (inSize <= 0 || p == null || (p?.durationMs ?: 0) <= 0) {
+                                Text(
+                                    "📥 Pick a video above — the size slider appears here and adapts to YOUR file (a 15 MB file gets an MB range, an 8 GB or 100 GB file gets a GB range). No fixed caps.",
+                                    color = Color(0xFFB9C0D0), fontSize = 12.sp
+                                )
+                            } else {
                             val rangeOk = maxMBf > minMBf
                             Text(
                                 "TARGET SIZE  (file is ${TargetBitrate.formatSizeShort(inSize)})",
@@ -325,14 +351,23 @@ class MainActivity : ComponentActivity() {
                                     valueRange = minMBf..maxMBf,
                                     enabled = !busy
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
                                         val mb = (inSize / 1_000_000f * frac).coerceIn(minMBf, maxMBf)
                                         FilterChip(
+                                            modifier = Modifier.weight(1f),
                                             selected = false,
                                             onClick = { targetMB = mb },
                                             enabled = !busy && inSize > 0,
-                                            label = { Text("${(frac * 100).roundToInt()}% • ${TargetBitrate.formatSizeShort((mb * 1_000_000).toLong())}") }
+                                            label = {
+                                                Text(
+                                                    "${(frac * 100).roundToInt()}% • ${TargetBitrate.formatSizeShort((mb * 1_000_000).toLong())}",
+                                                    maxLines = 1, softWrap = false, fontSize = 12.sp
+                                                )
+                                            }
                                         )
                                     }
                                 }
@@ -354,6 +389,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
+                            } // end video-present
                         }
 
                         // ---- Quality mode ----
@@ -381,17 +417,52 @@ class MainActivity : ComponentActivity() {
                         // ---- Manual bitrate mode ----
                         if (mode == 2) {
                             Text("VIDEO BITRATE", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = Color(0xFF8B93A7))
+                            Text(
+                                "Bitrate = how much data the video uses every second. Higher bitrate = sharper picture but a bigger file. Lower = smaller file but softer. If unsure, keep AUTO — it uses your input video's own bitrate.",
+                                color = Color(0xFFB9C0D0), fontSize = 12.sp
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = bitrateAuto,
+                                    onClick = { bitrateAuto = true },
+                                    enabled = !busy,
+                                    label = {
+                                        Text(
+                                            if (inputVideoBps > 0) "Auto ≈ ${TargetBitrate.formatBitrate(inputVideoBps)} (same as input)" else "Auto (same as input)",
+                                            maxLines = 1, softWrap = false, fontSize = 12.sp
+                                        )
+                                    }
+                                )
+                                FilterChip(
+                                    selected = !bitrateAuto,
+                                    onClick = { bitrateAuto = false },
+                                    enabled = !busy,
+                                    label = { Text("Manual", maxLines = 1, softWrap = false, fontSize = 12.sp) }
+                                )
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                OutlinedButton(onClick = { customMbps = (customMbps - 0.5f).coerceIn(0.2f, 100f) }, enabled = !busy) { Text("−") }
+                                OutlinedButton(
+                                    onClick = { customMbps = (customMbps - 0.5f).coerceIn(0.2f, 100f); bitrateAuto = false },
+                                    enabled = !busy && !bitrateAuto
+                                ) { Text("−") }
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (customMbps >= 10) "${customMbps.roundToInt()} Mbps" else String.format("%.1f Mbps", customMbps),
+                                    if (bitrateAuto && inputVideoBps > 0) TargetBitrate.formatBitrate(inputVideoBps)
+                                    else if (customMbps >= 10) "${customMbps.roundToInt()} Mbps" else String.format("%.1f Mbps", customMbps),
                                     fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White,
                                     modifier = Modifier.weight(1f)
                                 )
-                                OutlinedButton(onClick = { customMbps = (customMbps + 0.5f).coerceIn(0.2f, 100f) }, enabled = !busy) { Text("+") }
+                                OutlinedButton(
+                                    onClick = { customMbps = (customMbps + 0.5f).coerceIn(0.2f, 100f); bitrateAuto = false },
+                                    enabled = !busy && !bitrateAuto
+                                ) { Text("+") }
                             }
-                            Slider(value = customMbps, onValueChange = { customMbps = it }, valueRange = 0.2f..100f, enabled = !busy)
+                            Slider(
+                                value = if (bitrateAuto && inputVideoBps > 0) (inputVideoBps / 1_000_000f).coerceIn(0.2f, 100f) else customMbps,
+                                onValueChange = { customMbps = it; bitrateAuto = false },
+                                valueRange = 0.2f..100f,
+                                enabled = !busy && !bitrateAuto
+                            )
                             if (estBytes > 0) {
                                 Text("Est. output ≈ ${TargetBitrate.formatSizeShort(estBytes)}", color = Color(0xFF7EF0C1), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
@@ -483,6 +554,9 @@ class MainActivity : ComponentActivity() {
                     Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF123324))) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("✅ Done: ${f.name} • ${TargetBitrate.formatSizeShort(f.length())}", color = Color(0xFF7EF0C1), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            galleryNote?.let {
+                                Text("📁 Saved to Movies/TurboSqueeze (gallery) ✓", color = Color(0xFF7EF0C1), fontSize = 12.sp)
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { openFile(f) }) { Text("Open") }
                                 OutlinedButton(onClick = { shareFile(f) }) { Text("Share") }
@@ -496,7 +570,10 @@ class MainActivity : ComponentActivity() {
                 !enableCompression -> "⚡ INSTANT CONVERT"
                 mode == 0 -> "⚡ COMPRESS TO ${TargetBitrate.formatSizeShort((targetMB * 1_000_000).toLong())}"
                 mode == 1 -> "⚡ COMPRESS • ${Qualities.all[qualityIdx.coerceIn(0, 4)].label.uppercase()} ${Resolutions.all[resIdx.coerceIn(0, 6)].label}"
-                else -> "⚡ COMPRESS • ${if (customMbps >= 10) "${customMbps.roundToInt()} Mbps" else String.format("%.1f Mbps", customMbps)}"
+                else -> {
+                    val db = if (bitrateAuto && inputVideoBps > 0) inputVideoBps / 1_000_000f else customMbps
+                    "⚡ COMPRESS • ${if (db >= 10) "${db.roundToInt()} Mbps" else String.format("%.1f Mbps", db)}"
+                }
             }
             Button(
                 onClick = {
@@ -505,6 +582,7 @@ class MainActivity : ComponentActivity() {
                         busy = true
                         err = null
                         outFile = null
+                        galleryNote = null
                         progress = 0
                         window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         CompressService.start(this@MainActivity)
@@ -589,7 +667,11 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             val secs = (System.currentTimeMillis() - t0) / 1000
-                            status = "Finished in ${secs}s"
+                            val mime = if (outExt == "ts") "video/mp2t" else "video/mp4"
+                            val gal = saveToPublicGallery(finalFile, mime)
+                            galleryNote = gal
+                            status = if (gal != null) "Finished in ${secs}s • Saved to Movies/TurboSqueeze ✓"
+                            else "Finished in ${secs}s (gallery save failed — file is still in app storage)"
                             progress = 100
                             outFile = finalFile
                         } catch (e: Exception) {
@@ -632,6 +714,39 @@ class MainActivity : ComponentActivity() {
         if (ms <= 0) return "?"
         val s = ms / 1000
         return String.format("%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+    }
+
+    private fun saveToPublicGallery(f: File, mime: String): String? {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Movies/TurboSqueeze")
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val coll = android.provider.MediaStore.Video.Media
+                    .getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val uri = contentResolver.insert(coll, values) ?: return null
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    f.inputStream().use { inp -> inp.copyTo(out) }
+                }
+                val done = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, done, null, null)
+                uri.toString()
+            } else {
+                @Suppress("DEPRECATION")
+                val movies = android.os.Environment
+                    .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES)
+                val dir = File(movies, "TurboSqueeze").apply { mkdirs() }
+                val dest = File(dir, f.name)
+                f.copyTo(dest, overwrite = true)
+                sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(dest)))
+                dest.absolutePath
+            }
+        } catch (_: Exception) { null }
     }
 
     private fun openFile(f: File) {
